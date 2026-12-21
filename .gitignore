@@ -1,0 +1,47 @@
+# 学习数据与备份（不入库）
+state.json
+*.bak
+*.json.bak
+before-import-*.json
+*.corrupt-*
+*.tmp-*
+*.tmp-*.json
+
+# 本地测试/验收运行产物
+isolated-profile-*/
+ui-verify-*/
+ui-verification-*.txt
+selftest-results.txt
+selftest*.txt
+*.log
+*startup-error*.txt
+
+# 构建与发布产物
+release/
+bin/
+obj/
+*.exe
+*.pdb
+*.dll
+*.zip
+*.nupkg
+
+# 个人配置与工具缓存
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+*~
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+
+# 临时压缩/校验中间件
+*.7z
+*.rar
+*.tar
+*.gz
+*.tmp
