@@ -2,8 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading.Tasks;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
 using System.Windows;
@@ -13,6 +17,70 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
+
+sealed class BankHost:IDisposable
+{
+ readonly string root; readonly HttpListener listener=new HttpListener(); readonly int port;
+ readonly Func<BankStateSnapshot> readState; readonly Func<BankAnswerRequest,string,string,BankAnswerResponse> recordAnswer; readonly Func<string,BankFavoriteResponse> toggleFavorite; readonly Dictionary<string,BankQuestionIndex> questionIndex=new Dictionary<string,BankQuestionIndex>(StringComparer.Ordinal);
+ public Uri Home { get { return new Uri("http://127.0.0.1:"+port+"/"); } }
+ public BankHost(string folder, Func<BankStateSnapshot> read, Func<BankAnswerRequest,string,string,BankAnswerResponse> record, Func<string,BankFavoriteResponse> favorite)
+ {
+  root=Path.GetFullPath(folder); if(!Directory.Exists(root))throw new DirectoryNotFoundException("知识库目录不存在："+root);
+  if(read==null)throw new ArgumentNullException("read"); if(record==null)throw new ArgumentNullException("record"); if(favorite==null)throw new ArgumentNullException("favorite"); readState=read;recordAnswer=record;toggleFavorite=favorite;
+  LoadIndex();
+  port=58461; var probe=new TcpListener(IPAddress.Loopback,port); probe.Start(); probe.Stop();
+  listener.Prefixes.Add("http://127.0.0.1:"+port+"/"); listener.Start(); Task.Run((Action)Accept);
+ }
+ void LoadIndex()
+ {
+  string path=Path.Combine(root,"bank-data.js"),prefix="window.YUNNAN_BANK=";
+  if(!File.Exists(path))throw new FileNotFoundException("知识库缺少构建后的离线题目数据。",path);
+  string text=File.ReadAllText(path,Encoding.UTF8);if(text.Length>24*1024*1024||!text.StartsWith(prefix,StringComparison.Ordinal))throw new InvalidDataException("离线题库bundle格式错误。");
+  string json=text.Substring(prefix.Length).Trim();if(json.EndsWith(";",StringComparison.Ordinal))json=json.Substring(0,json.Length-1);
+  using(var stream=new MemoryStream(Encoding.UTF8.GetBytes(json))){var data=(BankRuntimeIndex)new DataContractJsonSerializer(typeof(BankRuntimeIndex)).ReadObject(stream);if(data==null||data.questions==null||data.questions.Count<800||data.questions.Count>30000)throw new InvalidDataException("离线题库数量未通过校验。");foreach(var q in data.questions){if(q==null||string.IsNullOrWhiteSpace(q.id)||q.id.Length>128||!BankProgress.ValidLetters(q.answer)||questionIndex.ContainsKey(q.id))throw new InvalidDataException("离线题库存在重复题号或无效答案。");questionIndex.Add(q.id,q);}}
+ }
+ async void Accept()
+ {
+  while(listener.IsListening)
+  {
+   HttpListenerContext ctx=null;try{ctx=await listener.GetContextAsync();}catch{break;}
+   Task.Run(()=>Reply(ctx));
+  }
+ }
+ void Reply(HttpListenerContext ctx)
+ {
+  try
+  {
+   string rel=Uri.UnescapeDataString(ctx.Request.Url.AbsolutePath.TrimStart('/'));if(string.IsNullOrEmpty(rel))rel="index.html";
+   if(rel.StartsWith("api/",StringComparison.Ordinal)) { Api(ctx,rel);return; }
+   string full=Path.GetFullPath(Path.Combine(root,rel.Replace('/',Path.DirectorySeparatorChar)));string prefix=root.TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
+   if(!full.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)){ctx.Response.StatusCode=403;ctx.Response.Close();return;}
+   if(!File.Exists(full)){ctx.Response.StatusCode=404;ctx.Response.Close();return;}
+   var info=new FileInfo(full);if(info.Length>24*1024*1024){ctx.Response.StatusCode=413;ctx.Response.Close();return;}
+   string ext=Path.GetExtension(full).ToLowerInvariant();ctx.Response.ContentType=ext==".html"?"text/html; charset=utf-8":ext==".js"?"application/javascript; charset=utf-8":ext==".css"?"text/css; charset=utf-8":ext==".json"?"application/json; charset=utf-8":ext==".png"?"image/png":ext==".jpg"||ext==".jpeg"?"image/jpeg":ext==".webp"?"image/webp":ext==".svg"?"image/svg+xml":"application/octet-stream";ctx.Response.ContentLength64=info.Length;ctx.Response.Headers["Cache-Control"]="no-store";
+   using(var input=File.OpenRead(full)){input.CopyTo(ctx.Response.OutputStream);}ctx.Response.Close();
+  }
+  catch{try{ctx.Response.StatusCode=500;ctx.Response.Close();}catch{}}
+ }
+ void Api(HttpListenerContext ctx,string path)
+ {
+  string origin=ctx.Request.Headers["Origin"],expected=ctx.Request.Url.GetLeftPart(UriPartial.Authority);
+  if(!string.IsNullOrEmpty(origin)&&!string.Equals(origin,expected,StringComparison.OrdinalIgnoreCase)){ctx.Response.StatusCode=403;ctx.Response.Close();return;}
+  if(path=="api/bank-state"&&ctx.Request.HttpMethod=="GET"){WriteJson(ctx,readState());return;}
+  if(ctx.Request.HttpMethod!="POST"){ctx.Response.StatusCode=405;ctx.Response.Close();return;}
+  if(ctx.Request.ContentLength64>8192){ctx.Response.StatusCode=413;ctx.Response.Close();return;}
+  using(var buffer=new MemoryStream()){byte[] bytes=new byte[4096];int count;while((count=ctx.Request.InputStream.Read(bytes,0,bytes.Length))>0){if(buffer.Length+count>8192){ctx.Response.StatusCode=413;ctx.Response.Close();return;}buffer.Write(bytes,0,count);}buffer.Position=0;
+   if(path=="api/bank-answer"){var request=(BankAnswerRequest)new DataContractJsonSerializer(typeof(BankAnswerRequest)).ReadObject(buffer);BankQuestionIndex question;if(request==null||string.IsNullOrWhiteSpace(request.questionId)||!questionIndex.TryGetValue(request.questionId,out question)){ctx.Response.StatusCode=404;WriteJson(ctx,new BankAnswerResponse{ok=false,message="真题题号未找到。"});return;}BankProgress.ValidLetters(request.chosen);string time=DateTime.Now.ToString("o",CultureInfo.InvariantCulture);WriteJson(ctx,recordAnswer(new BankAnswerRequest{questionId=question.id,chosen=request.chosen,answeredAt=time},question.answer,question.subject));return;}
+   if(path=="api/bank-favorite"){var request=(BankFavoriteRequest)new DataContractJsonSerializer(typeof(BankFavoriteRequest)).ReadObject(buffer);if(request==null||!questionIndex.ContainsKey(request.questionId)){ctx.Response.StatusCode=404;WriteJson(ctx,new BankFavoriteResponse{ok=false,message="真题题号未找到。"});return;}WriteJson(ctx,toggleFavorite(request.questionId));return;}
+   ctx.Response.StatusCode=404;ctx.Response.Close();
+  }
+ }
+ static void WriteJson(HttpListenerContext ctx,object data)
+ {
+  using(var buffer=new MemoryStream()){new DataContractJsonSerializer(data.GetType()).WriteObject(buffer,data);byte[] bytes=buffer.ToArray();ctx.Response.StatusCode=200;ctx.Response.ContentType="application/json; charset=utf-8";ctx.Response.Headers["Cache-Control"]="no-store";ctx.Response.ContentLength64=bytes.Length;ctx.Response.OutputStream.Write(bytes,0,bytes.Length);ctx.Response.Close();}
+ }
+ public void Dispose(){try{listener.Stop();listener.Close();}catch{}}
+}
 
 public sealed class TaskView
 {
@@ -49,6 +117,7 @@ sealed class StudyWindow
 {
     public readonly Window Window;
     public readonly DataStore Store;
+    BankHost bankHost;
     public AppState State { get; private set; }
     readonly bool testMode;
     readonly FocusClock clock = new FocusClock();
@@ -76,11 +145,11 @@ sealed class StudyWindow
         Button("MaximizeButton", () => Window.WindowState = Window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized);
         Button("CloseButton", () => Window.Close());
         Window.Closing += (s, e) => { try { Flush(); saveTimer.Stop(); tickTimer.Stop(); } catch (Exception error) { e.Cancel = true; ShowError(error); } };
-        Window.Closed += (s, e) => SystemEvents.PowerModeChanged -= OnPowerMode;
+        Window.Closed += (s, e) => { SystemEvents.PowerModeChanged -= OnPowerMode; if (bankHost != null) bankHost.Dispose(); };
         SystemEvents.PowerModeChanged += OnPowerMode;
         saveTimer.Tick += (s, e) => { saveTimer.Stop(); Safe(() => Flush()); };
         tickTimer.Tick += (s, e) => Safe(Tick);
-        WireToday(); WirePlan(); WireFocus(); WireMistakes(); WireReview(); WireSettings(); WireScores();
+        WireToday(); WirePlan(); WireFocus(); WireMistakes(); WireReview(); WireSettings(); WireScores(); WireKnowledgeBank();
         RefreshSettings(); RebuildSchedule(); RefreshAll();
         Status(Store.RecoveryNotice ?? "云南省考独立版 · 所有修改自动保存");
         tickTimer.Start();
@@ -300,6 +369,29 @@ sealed class StudyWindow
         string[] palette = { "#EDF0EA", "#DCE8D4", "#C3D6B7", "#99B586", "#668354" };
         C<ItemsControl>("Heatmap").ItemsSource = Enumerable.Range(0, 14).Select(i => { var date = DateTime.Today.AddDays(i - 13); var day = Plan.Day(State, date, false); int shade = Plan.Learned(day) ? Math.Max(1, Plan.Done(day)) : 0; return new { Number = date.Day.ToString(), Month = date.ToString("MM.dd"), Fill = palette[shade], Ink = shade >= 3 ? "White" : "#465544" }; }).ToArray();
         C<ListBox>("ScoreList").ItemsSource = State.Scores.OrderByDescending(s => s.Date).ThenByDescending(s => s.Id).ToList();
+    }
+    void WireKnowledgeBank()
+    {
+        Button("OpenKnowledgeBank", OpenKnowledgeBank);
+        C<RadioButton>("NavBank").Click += (s, e) => Safe(OpenKnowledgeBank);
+    }
+    BankStateSnapshot ReadBankState()
+    {
+        return Window.Dispatcher.Invoke(new Func<BankStateSnapshot>(() => new BankStateSnapshot { attempts = State.BankAttempts.Select(a => new BankAttempt { QuestionId = a.QuestionId, Chosen = a.Chosen, CorrectAnswer = a.CorrectAnswer, Correct = a.Correct, AnsweredAt = a.AnsweredAt }).ToList(), favorites = State.BankFavorites.ToList() }));
+    }
+    BankAnswerResponse RecordBankAnswer(BankAnswerRequest request, string answer, string subject)
+    {
+        return Window.Dispatcher.Invoke(new Func<BankAnswerResponse>(() => { bool correct = BankProgress.Record(State, request.questionId, request.chosen, answer, DateTime.Now.ToString("o", CultureInfo.InvariantCulture), subject); SaveNow(); RefreshAll(); Status(correct ? "题库答对已保存到本机" : "错题已加入原有错题复习并保存到本机"); return new BankAnswerResponse { ok = true, correct = correct, answer = new string(answer.OrderBy(ch => ch).ToArray()), message = correct ? "已保存" : "已保存错题" }; }));
+    }
+    BankFavoriteResponse ToggleBankFavorite(string questionId)
+    {
+        return Window.Dispatcher.Invoke(new Func<BankFavoriteResponse>(() => { bool favorite = BankProgress.ToggleFavorite(State, questionId); SaveNow(); RefreshAll(); return new BankFavoriteResponse { ok = true, favorite = favorite, message = favorite ? "已收藏" : "已取消收藏" }; }));
+    }
+    void OpenKnowledgeBank()
+    {
+        if (bankHost == null) bankHost = new BankHost(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "knowledge-bank"), ReadBankState, RecordBankAnswer, ToggleBankFavorite);
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = bankHost.Home.AbsoluteUri, UseShellExecute = true });
+        Status("知识库与题库已在本机浏览器打开；页面端答题与收藏保存在本机浏览器。");
     }
     void WireSettings()
     {

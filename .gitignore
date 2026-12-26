@@ -45,3 +45,6 @@ __pycache__/
 *.tar
 *.gz
 *.tmp
+
+# 本地抓取缓存与cookie不发布
+tools/source-cache/

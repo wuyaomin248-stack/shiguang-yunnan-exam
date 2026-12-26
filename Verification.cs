@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Text.RegularExpressions;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -23,7 +25,7 @@ static class Verification
         {
             var state = new AppState { PlanStart = "2027-01-01", ExamDate = "" };
             check("default study start is today and exam date stays empty", new AppState().PlanStart == Plan.Key(DateTime.Today) && string.IsNullOrEmpty(new AppState().ExamDate));
-            check("new profile keeps all result collections empty", new AppState().Days.Count == 0 && new AppState().Mistakes.Count == 0 && new AppState().Reviews.Count == 0 && new AppState().Scores.Count == 0);
+            check("new profile keeps all result collections empty", new AppState().Days.Count == 0 && new AppState().Mistakes.Count == 0 && new AppState().Reviews.Count == 0 && new AppState().Scores.Count == 0 && new AppState().BankAttempts.Count == 0 && new AppState().BankFavorites.Count == 0);
             check("zero start 84-day complete plan", Plan.Days.Length == 84 && Plan.Days.All(d => d.Goals.Length == 4 && d.Goals.All(g => !string.IsNullOrWhiteSpace(g))));
             check("day sequence contiguous", Plan.Days.Select(d => d.Index).SequenceEqual(Enumerable.Range(0, 84)));
             check("five ascending learning phases", Plan.Days.Select(d => d.Phase).Distinct().SequenceEqual(Enumerable.Range(0, 5)) && Plan.Days[0].Phase == 0 && Plan.Days[6].Phase == 0 && Plan.Days[7].Phase == 1 && Plan.Days[34].Phase == 1 && Plan.Days[35].Phase == 2 && Plan.Days[55].Phase == 2 && Plan.Days[56].Phase == 3 && Plan.Days[69].Phase == 3 && Plan.Days[70].Phase == 4);
@@ -66,12 +68,20 @@ static class Verification
             check("preview does not create unseen day", Plan.Day(state, new DateTime(2027, 3, 1), false) == null && state.Days.Count == 2);
             state.Mistakes.Add(new Mistake { Id = 1, Subject = "申论", Point = "概括遗漏要点", Why = "未回扣材料", Redo = "2027-02-21", Completed = true, ReviewCount = 1 });
             state.Reviews.Add(new Review { Week = "2027-02-15", Text = "周复盘" }); state.Scores.Add(new MockScore { Id = 1, Date = "2027-02-18", Subject = "申论", Score = 72.5, Minutes = 150 });
+            check("single choice source answer records correctly", BankProgress.Record(state, "yn-2025-6", "A", "A", "2027-02-18T10:00:00", "言语理解") && state.BankAttempts.Count == 1);
+            check("multi answer normalizes selected order", BankProgress.Record(state, "yn-2025-1", "BA", "AB", "2027-02-18T10:01:00", "政治理论") && state.BankAttempts[1].Chosen == "AB");
+            check("multi answer rejects a missing option and creates source-linked review", !BankProgress.Record(state, "yn-2025-1", "A", "AB", "2027-02-18T10:02:00", "政治理论") && state.Mistakes.Any(m => m.BankQuestionId == "yn-2025-1" && !m.Completed));
+            check("bank favorite toggles without duplicate source IDs", BankProgress.ToggleFavorite(state, "yn-2025-1") && !BankProgress.ToggleFavorite(state, "yn-2025-1") && state.BankFavorites.Count == 0);
+            check("bank rejects malformed letters and unstable identifiers", Reject(() => BankProgress.Record(state, "yn-2025-1", "AZ", "AB", "now", "政治理论")) && Reject(() => BankProgress.Record(state, "", "A", "A", "now", "政治理论")));
             state.PlanStart = "2027-02-01"; var shorterHistory = Plan.Schedule(state);
-            check("replanning preserves dated task, note, focus, mistake, review and score", shorterHistory.Length == Plan.Count(state) && state.Days.Count == 2 && day.Date == "2027-02-18" && day.Note == "今日记录·中文" && day.FocusMin == 25 && state.Mistakes.Count == 1 && state.Reviews[0].Text == "周复盘" && state.Scores[0].Score == 72.5);
+            check("replanning preserves dated task, note, focus, mistake, review and score", shorterHistory.Length == Plan.Count(state) && state.Days.Count == 2 && day.Date == "2027-02-18" && day.Note == "今日记录·中文" && day.FocusMin == 25 && state.Mistakes.Count == 2 && state.Reviews[0].Text == "周复盘" && state.Scores[0].Score == 72.5);
             state.PlanStart = "2027-01-01";
             var store = new DataStore(Path.Combine(root, "profile")); store.Save(state); var copy = store.Load();
             check("JSON roundtrip task, note and focus", copy.Days[0].Tasks[0] && copy.Days[0].Note == "今日记录·中文" && copy.Days[0].FocusMin == 25);
             check("JSON roundtrip mistake, review and score", copy.Mistakes[0].Completed && copy.Reviews[0].Text == "周复盘" && copy.Scores[0].Score == 72.5);
+            check("JSON roundtrip answer, wrong question and favorite", copy.BankAttempts.Count == 2 && copy.BankAttempts[1].Chosen == "A" && !copy.BankAttempts[1].Correct && copy.BankFavorites.Count == 0 && copy.Mistakes.Any(m => m.BankQuestionId == "yn-2025-1"));
+            string legacy = Path.Combine(root, "legacy-no-bank-fields.json"); File.WriteAllText(legacy, "{\"Schema\":\"YG.YunnanExam.v1\",\"ExamDate\":\"\",\"PlanStart\":\"2027-01-01\",\"PaperType\":0,\"TopMost\":false,\"Days\":[],\"Mistakes\":[],\"Reviews\":[],\"Scores\":[]}", new UTF8Encoding(false)); var legacyState = StateJson.Read(legacy);
+            check("legacy schema migrates absent question bank collections", legacyState.BankAttempts != null && legacyState.BankFavorites != null && legacyState.Days.Count == 0);
             copy.Days[0].Note = "second"; store.Save(copy);
             check("atomic backup previous valid state", StateJson.Read(store.FilePath + ".bak").Days[0].Note == "今日记录·中文");
             File.WriteAllText(store.FilePath, "broken JSON"); var recovered = store.Load();
@@ -107,6 +117,11 @@ static class Verification
         var window = new StudyWindow(store, true).Window; window.Show(); window.Close();
         return !File.Exists(store.FilePath) && !Directory.Exists(store.Folder);
     }
+    static string ReadLocal(Uri home, string relative)
+    {
+        var request = (HttpWebRequest)WebRequest.Create(new Uri(home, relative)); request.Timeout = 5000; request.ReadWriteTimeout = 5000;
+        using (var response = (HttpWebResponse)request.GetResponse()) using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8)) return reader.ReadToEnd();
+    }
     public static int UI(string outputFolder)
     {
         outputFolder = Path.GetFullPath(outputFolder); Directory.CreateDirectory(outputFolder);
@@ -125,6 +140,7 @@ static class Verification
                 check("opening window has a direct Day01 guide control", view.C<Button>("TodayGuide").Visibility == Visibility.Visible && view.C<TextBlock>("TasksCaption").Text.Contains("认识考试") && Plan.Schedule(view.State)[0].Goals[0].Contains("比重"));
                 check("window open and close without action creates no profile", NoWriteOnClose(outputFolder));
                 check("fresh UI starts with an empty optional exam date", view.C<DatePicker>("ExamDatePicker").SelectedDate == null && Plan.Start(view.State) == DateTime.Today);
+                check("desktop exposes offline knowledge and question bank", view.C<RadioButton>("NavBank") != null && view.C<Button>("OpenKnowledgeBank").Content.ToString().Contains("题库"));
                 check("fresh UI has four actionable daily slots", view.C<ItemsControl>("TasksList").Items.Count == 4);
                 check("fresh UI contains no score or mistake rows", view.C<ListBox>("ScoreList").Items.Count == 0 && view.C<ListBox>("MistakeList").Items.Count == 0);
                 check("UI phase names match the requested learning order", Plan.Phases.SequenceEqual(new[] { "认识考试", "基础学习", "专项巩固", "真题训练", "考前模拟" }));
@@ -172,6 +188,14 @@ static class Verification
                 if (guideWindow != null) { Capture(guideWindow, Path.Combine(outputFolder, "day01-guide.png")); guideWindow.Close(); }
                 Capture(window, Path.Combine(outputFolder, "home-after-isolated-tests.png"));
                 check("province store isolated from exam app", !data.Folder.Contains("Kaoyan") && data.Load().Schema == AppState.Identity);
+                stage = "local offline knowledge bank";
+                using (var server = new BankHost(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "knowledge-bank"), () => new BankStateSnapshot { attempts = new List<BankAttempt>(), favorites = new List<string>() }, (request, answer, subject) => new BankAnswerResponse { ok = true, correct = true, answer = answer, message = subject }, id => new BankFavoriteResponse { ok = true, favorite = true, message = id }))
+                {
+                    string home = ReadLocal(server.Home, ""), script = ReadLocal(server.Home, "app.js"), bundle = ReadLocal(server.Home, "bank-data.js"), manifest = ReadLocal(server.Home, "assets/manifest.json");
+                    check("offline bank is loopback-only", server.Home.Host == "127.0.0.1");
+                    check("offline bank serves usable content and practice data", home.Contains("知识" ) && script.Contains("renderPractice") && bundle.Contains("政治理论") && bundle.Contains("questionCount"));
+                    check("offline bank serves deduplicated image manifest", manifest.Contains("upload.gkzhenti.cn") && manifest.Length > 1000);
+                }
             }
             catch (Exception error) { fail++; lines.Add("FAIL UI at " + stage + ": " + error); }
             finally { lines.Add("RESULT pass=" + pass + " fail=" + fail); File.WriteAllLines(Path.Combine(outputFolder, "ui-verification.txt"), lines, new UTF8Encoding(false)); try { window.Close(); } catch { } try { if (Directory.Exists(data.Folder)) Directory.Delete(data.Folder, true); } catch { } app.Shutdown(fail == 0 ? 0 : 1); }

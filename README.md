@@ -109,6 +109,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
 
 `docs/study-plan.md` 和 `docs/quickstart.md` 为独立使用说明，路径均为相对路径。
 
+知识库与题库说明见 [docs/knowledge-bank.md](docs/knowledge-bank.md)。点击应用左侧“知识库与题库”可打开本机离线页面；构建后的发布目录含 `knowledge-bank/` 和 468 个题图。
+
 ## 说明
 
 - 本程序是学习计划与记录工具，不提供自动阅卷、考试题库或分数预测。
@@ -122,3 +124,7 @@ materials/云南省考真题_整理版_2022-2026.zip 是 2022—2026 年云南�
 压缩包 SHA-256：87D43B48B7790199B6139F729BC7914A5AB9A683484F32F4B26F7E83713E26FA
 
 materials/云南省考备考老师推荐与学习计划.md 记录申论、言语、数量资料判断、政治理论的备考老师对应关系和学习计划。
+
+## 知识库题库 v2
+
+下载 [拾光云南省考知识库题库-v2.zip](materials/拾光云南省考知识库题库-v2.zip)，包含桌面程序、离线知识库和题图；本地校验值见 docs/knowledge-bank.md。

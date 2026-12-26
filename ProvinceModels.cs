@@ -26,6 +26,7 @@ public sealed class Mistake
     [DataMember] public string Redo { get; set; }
     [DataMember] public bool Completed { get; set; }
     [DataMember] public int ReviewCount { get; set; }
+    [DataMember] public string BankQuestionId { get; set; }
 }
 [DataContract]
 public sealed class Review
@@ -44,6 +45,30 @@ public sealed class MockScore
     public string Summary { get { return Date + "  ·  " + Subject + "  " + Score.ToString("0.##", CultureInfo.InvariantCulture) + "/100  ·  " + Minutes + "分钟" + (Subject == "申论" ? "（自估分）" : ""); } }
 }
 [DataContract]
+public sealed class BankAttempt
+{
+    [DataMember] public string QuestionId { get; set; }
+    [DataMember] public string Chosen { get; set; }
+    [DataMember] public string CorrectAnswer { get; set; }
+    [DataMember] public bool Correct { get; set; }
+    [DataMember] public string AnsweredAt { get; set; }
+}
+
+[DataContract]
+sealed class BankQuestionIndex { [DataMember] public string id { get; set; } [DataMember] public string answer { get; set; } [DataMember] public string subject { get; set; } }
+[DataContract]
+sealed class BankRuntimeIndex { [DataMember] public List<BankQuestionIndex> questions { get; set; } }
+[DataContract]
+sealed class BankAnswerRequest { [DataMember] public string questionId { get; set; } [DataMember] public string chosen { get; set; } [DataMember] public string answeredAt { get; set; } }
+[DataContract]
+sealed class BankFavoriteRequest { [DataMember] public string questionId { get; set; } }
+[DataContract]
+sealed class BankAnswerResponse { [DataMember] public bool ok { get; set; } [DataMember] public bool correct { get; set; } [DataMember] public string answer { get; set; } [DataMember] public string message { get; set; } }
+[DataContract]
+sealed class BankFavoriteResponse { [DataMember] public bool ok { get; set; } [DataMember] public bool favorite { get; set; } [DataMember] public string message { get; set; } }
+[DataContract]
+sealed class BankStateSnapshot { [DataMember] public List<BankAttempt> attempts { get; set; } [DataMember] public List<string> favorites { get; set; } }
+[DataContract]
 public sealed class AppState
 {
     public const string Identity = "YG.YunnanExam.v1";
@@ -56,10 +81,40 @@ public sealed class AppState
     [DataMember] public List<Mistake> Mistakes { get; set; }
     [DataMember] public List<Review> Reviews { get; set; }
     [DataMember] public List<MockScore> Scores { get; set; }
+    [DataMember] public List<BankAttempt> BankAttempts { get; set; }
+    [DataMember] public List<string> BankFavorites { get; set; }
     public AppState()
     {
         Schema = Identity; ExamDate = ""; PlanStart = Plan.Key(DateTime.Today); PaperType = 0;
-        Days = new List<DayRecord>(); Mistakes = new List<Mistake>(); Reviews = new List<Review>(); Scores = new List<MockScore>();
+        Days = new List<DayRecord>(); Mistakes = new List<Mistake>(); Reviews = new List<Review>(); Scores = new List<MockScore>(); BankAttempts = new List<BankAttempt>(); BankFavorites = new List<string>();
+    }
+}
+static class BankProgress
+{
+    public static bool ValidLetters(string value) { return !string.IsNullOrEmpty(value) && value.Length <= 6 && value.All(ch => ch >= 'A' && ch <= 'F') && value.Distinct().Count() == value.Length; }
+    static string Normalize(string value) { if (!ValidLetters(value)) throw new InvalidDataException("答案须为A—F的选项组合。"); return new string(value.OrderBy(ch => ch).ToArray()); }
+    public static bool Record(AppState state, string questionId, string chosen, string correctAnswer, string answeredAt, string subject)
+    {
+        if (state == null || string.IsNullOrWhiteSpace(questionId) || questionId.Length > 128 || string.IsNullOrWhiteSpace(answeredAt) || answeredAt.Length > 64) throw new InvalidDataException("题库作答记录缺少题号或时间。");
+        string selected = Normalize(chosen), correct = Normalize(correctAnswer); bool pass = string.Equals(selected, correct, StringComparison.Ordinal);
+        var attempt = state.BankAttempts.FirstOrDefault(a => a.QuestionId == questionId);
+        if (attempt == null) { if (state.BankAttempts.Count >= 100000) throw new InvalidDataException("题库答题记录已达上限。"); attempt = new BankAttempt { QuestionId = questionId }; state.BankAttempts.Add(attempt); }
+        attempt.Chosen = selected; attempt.CorrectAnswer = correct; attempt.Correct = pass; attempt.AnsweredAt = answeredAt;
+        var mistake = state.Mistakes.FirstOrDefault(m => m.BankQuestionId == questionId);
+        if (!pass)
+        {
+            if (mistake == null) { if (state.Mistakes.Count >= 30000) throw new InvalidDataException("错题记录已达上限。"); mistake = new Mistake { Id = state.Mistakes.Select(m => m.Id).DefaultIfEmpty(0).Max() + 1, BankQuestionId = questionId, Subject = "行测·" + (subject ?? "综合"), Point = questionId + " · 题库复做" }; state.Mistakes.Add(mistake); }
+            mistake.Why = "本次选择：" + selected + "；来源答案：" + correct + "；复习提示：先重做并核对题干依据，再安排独立复测。"; mistake.Redo = Plan.Key(DateTime.Today); mistake.Completed = false;
+        }
+        else if (mistake != null && !mistake.Completed) { mistake.Completed = true; mistake.ReviewCount++; }
+        return pass;
+    }
+    public static bool ToggleFavorite(AppState state, string questionId)
+    {
+        if (state == null || string.IsNullOrWhiteSpace(questionId) || questionId.Length > 128) throw new InvalidDataException("题库收藏题号无效。");
+        if (state.BankFavorites.Remove(questionId)) return false;
+        if (state.BankFavorites.Count >= 100000) throw new InvalidDataException("题库收藏已达上限。");
+        state.BankFavorites.Add(questionId); return true;
     }
 }
 public sealed class TrainingDay
@@ -157,8 +212,9 @@ static class StateJson
     public static AppState Read(string file)
     {
         if (new FileInfo(file).Length > 20 * 1024 * 1024) throw new InvalidDataException("备份超过20MB，请检查文件。");
-        using (var stream = File.OpenRead(file)) { var data = (AppState)new DataContractJsonSerializer(typeof(AppState)).ReadObject(stream); Validate(data); return data; }
+        using (var stream = File.OpenRead(file)) { var data = (AppState)new DataContractJsonSerializer(typeof(AppState)).ReadObject(stream); Upgrade(data); Validate(data); return data; }
     }
+    static void Upgrade(AppState state) { if (state == null) return; if (state.BankAttempts == null) state.BankAttempts = new List<BankAttempt>(); if (state.BankFavorites == null) state.BankFavorites = new List<string>(); }
     public static void Validate(AppState state)
     {
         if (state == null || state.Schema != AppState.Identity) throw new InvalidDataException("这不是云南省考助手备份，不能与考研版混用。");
@@ -166,12 +222,14 @@ static class StateJson
         if (!string.IsNullOrWhiteSpace(state.ExamDate)) Plan.Date(state.ExamDate);
         Plan.Count(state);
         if (state.PaperType < 0 || state.PaperType > 2) throw new InvalidDataException("申论卷类错误。");
-        if (state.Days == null || state.Mistakes == null || state.Reviews == null || state.Scores == null) throw new InvalidDataException("备份字段不完整。");
-        if (state.Days.Count > 40000 || state.Mistakes.Count > 30000 || state.Reviews.Count > 10000 || state.Scores.Count > 10000) throw new InvalidDataException("备份记录数量异常。");
+        if (state.Days == null || state.Mistakes == null || state.Reviews == null || state.Scores == null || state.BankAttempts == null || state.BankFavorites == null) throw new InvalidDataException("备份字段不完整。");
+        if (state.Days.Count > 40000 || state.Mistakes.Count > 30000 || state.Reviews.Count > 10000 || state.Scores.Count > 10000 || state.BankAttempts.Count > 100000 || state.BankFavorites.Count > 100000) throw new InvalidDataException("备份记录数量异常。");
         var days = new HashSet<string>(); foreach (var d in state.Days) { if (d == null) throw new InvalidDataException("空记录。"); Plan.Date(d.Date); if (!days.Add(d.Date) || d.Tasks == null || d.Tasks.Length != 4 || d.FocusMin < 0 || d.FocusMin > 1440 || (d.Note ?? "").Length > 200000) throw new InvalidDataException("学习记录异常。"); }
         var ids = new HashSet<int>(); foreach (var m in state.Mistakes) { if (m == null || m.Id < 1 || !ids.Add(m.Id) || string.IsNullOrWhiteSpace(m.Point) || (m.Point ?? "").Length > 5000 || (m.Why ?? "").Length > 200000 || m.ReviewCount < 0) throw new InvalidDataException("错题记录异常。"); Plan.Date(m.Redo); }
         var weeks = new HashSet<string>(); foreach (var r in state.Reviews) { if (r == null || !weeks.Add(r.Week) || (r.Text ?? "").Length > 200000) throw new InvalidDataException("复盘记录异常。"); if (Plan.Monday(Plan.Date(r.Week)) != Plan.Date(r.Week)) throw new InvalidDataException("复盘日期不是周一。"); }
         ids.Clear(); foreach (var s in state.Scores) { if (s == null || s.Id < 1 || !ids.Add(s.Id) || (s.Subject != "行测" && s.Subject != "申论") || double.IsNaN(s.Score) || double.IsInfinity(s.Score) || s.Score < 0 || s.Score > 100 || s.Minutes < 1 || s.Minutes > 600) throw new InvalidDataException("成绩或用时不正确。"); Plan.Date(s.Date); }
+        var qids=new HashSet<string>(StringComparer.Ordinal); foreach(var a in state.BankAttempts) { if(a==null||string.IsNullOrWhiteSpace(a.QuestionId)||a.QuestionId.Length>128||!qids.Add(a.QuestionId)||!BankProgress.ValidLetters(a.Chosen)||!BankProgress.ValidLetters(a.CorrectAnswer)||string.IsNullOrWhiteSpace(a.AnsweredAt)||a.AnsweredAt.Length>64||a.Correct!=string.Equals(a.Chosen,a.CorrectAnswer,StringComparison.Ordinal)) throw new InvalidDataException("题库答题记录异常。"); }
+        qids.Clear(); foreach(var id in state.BankFavorites) if(string.IsNullOrWhiteSpace(id)||id.Length>128||!qids.Add(id)) throw new InvalidDataException("题库收藏记录异常。");
     }
     public static byte[] Bytes(AppState state) { Validate(state); using (var ms = new MemoryStream()) { new DataContractJsonSerializer(typeof(AppState)).WriteObject(ms, state); return ms.ToArray(); } }
 }

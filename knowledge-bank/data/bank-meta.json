@@ -1,0 +1,70 @@
+{
+  "questionCount": 1225,
+  "knowledgeCount": 72,
+  "essayPaperCount": 5,
+  "years": [
+    2016,
+    2017,
+    2018,
+    2019,
+    2020,
+    2021,
+    2022,
+    2023,
+    2024,
+    2025,
+    2026
+  ],
+  "bySubject": {
+    "政治理论": 19,
+    "常识判断": 200,
+    "言语理解": 361,
+    "数量关系": 109,
+    "判断推理": 371,
+    "资料分析": 165
+  },
+  "byYear": {
+    "2016": 120,
+    "2017": 120,
+    "2018": 120,
+    "2019": 120,
+    "2020": 120,
+    "2021": 99,
+    "2022": 110,
+    "2023": 99,
+    "2024": 100,
+    "2025": 109,
+    "2026": 108
+  },
+  "answerKeyOnly": 1205,
+  "sourceExplained": 20,
+  "questionImageRefs": 534,
+  "assetsDownloaded": 468,
+  "rejectedItems": [
+    {
+      "year": 2026,
+      "number": 3,
+      "reason": "source item explicitly missing"
+    },
+    {
+      "year": 2026,
+      "number": 94,
+      "reason": "source item explicitly missing"
+    },
+    {
+      "year": 2025,
+      "number": 44,
+      "reason": "source item explicitly missing"
+    },
+    {
+      "year": 2023,
+      "number": 55,
+      "reason": "source item explicitly missing"
+    },
+    {
+      "year": 2021,
+      "number": 45,
+      "reason": "source item explicitly missing"
+    }
+  ]
+}
